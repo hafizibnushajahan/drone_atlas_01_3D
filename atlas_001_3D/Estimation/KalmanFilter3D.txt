@@ -1,0 +1,243 @@
+import numpy as np
+
+
+class KalmanFilter3D:
+    """
+    3D Kalman Filter for simplified quadcopter state estimation.
+
+    State:
+        [x, y, z, vx, vy, vz, yaw]
+
+    Inputs:
+        IMU acceleration:
+            [ax, ay, az]
+
+    Measurements:
+        GPS3D:
+            [x, y, z]
+
+        Barometer:
+            z
+
+        Compass3D:
+            yaw
+    """
+
+    def __init__(
+        self,
+        dt,
+        process_noise=0.05,
+        gps_noise=0.15,
+        barometer_noise=0.05,
+        compass_noise=0.02
+    ):
+        self.dt = dt
+
+        # State:
+        # [x, y, z, vx, vy, vz, yaw]
+        self.x = np.array([
+            0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0,
+            0.0
+        ])
+
+        self.P = np.eye(7) * 1.0
+
+        # State transition
+        self.F = np.array([
+            [1, 0, 0, dt, 0, 0, 0],
+            [0, 1, 0, 0, dt, 0, 0],
+            [0, 0, 1, 0, 0, dt, 0],
+            [0, 0, 0, 1, 0, 0, 0],
+            [0, 0, 0, 0, 1, 0, 0],
+            [0, 0, 0, 0, 0, 1, 0],
+            [0, 0, 0, 0, 0, 0, 1],
+        ], dtype=float)
+
+        # Control matrix for IMU acceleration
+        self.B = np.array([
+            [0.5 * dt * dt, 0, 0],
+            [0, 0.5 * dt * dt, 0],
+            [0, 0, 0.5 * dt * dt],
+            [dt, 0, 0],
+            [0, dt, 0],
+            [0, 0, dt],
+            [0, 0, 0],
+        ], dtype=float)
+
+        # GPS measures x, y, z
+        self.H_gps = np.array([
+            [1, 0, 0, 0, 0, 0, 0],
+            [0, 1, 0, 0, 0, 0, 0],
+            [0, 0, 1, 0, 0, 0, 0],
+        ], dtype=float)
+
+        # Barometer measures z
+        self.H_barometer = np.array([
+            [0, 0, 1, 0, 0, 0, 0],
+        ], dtype=float)
+
+        # Compass measures yaw
+        self.H_compass = np.array([
+            [0, 0, 0, 0, 0, 0, 1],
+        ], dtype=float)
+
+        self.Q = np.eye(7) * process_noise
+
+        self.R_gps = np.eye(3) * gps_noise**2
+        self.R_barometer = np.array([[barometer_noise**2]])
+        self.R_compass = np.array([[compass_noise**2]])
+
+        self.I = np.eye(7)
+
+    def predict(self, acceleration=None):
+        """
+        Predict state forward using IMU acceleration.
+        """
+
+        if acceleration is None:
+            acceleration = np.array([0.0, 0.0, 0.0])
+
+        acceleration = np.asarray(acceleration, dtype=float)
+
+        if acceleration.shape[0] != 3:
+            raise ValueError(
+                "KalmanFilter3D expected acceleration shape [3]: [ax, ay, az]"
+            )
+
+        self.x = self.F @ self.x + self.B @ acceleration
+        self.x[6] = self.normalize_angle(self.x[6])
+
+        self.P = self.F @ self.P @ self.F.T + self.Q
+
+        return self.x.copy()
+
+    def update_gps(self, gps_measurement):
+        """
+        GPS update using [x, y, z].
+        """
+
+        z = np.asarray(gps_measurement, dtype=float)
+
+        if z.shape[0] != 3:
+            raise ValueError(
+                "KalmanFilter3D expected GPS measurement shape [3]: [x, y, z]"
+            )
+
+        return self._linear_update(
+            measurement=z,
+            H=self.H_gps,
+            R=self.R_gps
+        )
+
+    def update_barometer(self, altitude_measurement):
+        """
+        Barometer update using altitude z.
+        """
+
+        z = np.array([float(altitude_measurement)], dtype=float)
+
+        return self._linear_update(
+            measurement=z,
+            H=self.H_barometer,
+            R=self.R_barometer
+        )
+
+    def update_compass(self, yaw_measurement):
+        """
+        Compass update using yaw angle.
+        """
+
+        z = np.array([float(yaw_measurement)], dtype=float)
+
+        y = z - self.H_compass @ self.x
+        y[0] = self.normalize_angle(y[0])
+
+        S = self.H_compass @ self.P @ self.H_compass.T + self.R_compass
+        K = self.P @ self.H_compass.T @ np.linalg.inv(S)
+
+        self.x = self.x + K @ y
+        self.x[6] = self.normalize_angle(self.x[6])
+
+        self.P = (self.I - K @ self.H_compass) @ self.P
+
+        return self.x.copy()
+
+    def _linear_update(self, measurement, H, R):
+        """
+        Standard Kalman filter linear measurement update.
+        """
+
+        y = measurement - H @ self.x
+
+        S = H @ self.P @ H.T + R
+        K = self.P @ H.T @ np.linalg.inv(S)
+
+        self.x = self.x + K @ y
+        self.x[6] = self.normalize_angle(self.x[6])
+
+        self.P = (self.I - K @ H) @ self.P
+
+        return self.x.copy()
+
+    def step(
+        self,
+        gps_measurement=None,
+        acceleration=None,
+        altitude_measurement=None,
+        yaw_measurement=None
+    ):
+        """
+        Full sensor-fusion step.
+
+        Order:
+            1. predict using IMU acceleration
+            2. update with GPS if available
+            3. update with barometer if available
+            4. update with compass if available
+        """
+
+        self.predict(acceleration=acceleration)
+
+        if gps_measurement is not None:
+            self.update_gps(gps_measurement)
+
+        if altitude_measurement is not None:
+            self.update_barometer(altitude_measurement)
+
+        if yaw_measurement is not None:
+            self.update_compass(yaw_measurement)
+
+        return self.x.copy()
+
+    def set_state(self, state):
+        """
+        Manually initialize or reset filter state.
+        """
+
+        state = np.asarray(state, dtype=float)
+
+        if state.shape[0] != 7:
+            raise ValueError(
+                "KalmanFilter3D expected state shape [7]: "
+                "[x, y, z, vx, vy, vz, yaw]"
+            )
+
+        self.x = state.copy()
+        self.x[6] = self.normalize_angle(self.x[6])
+
+    def get_position(self):
+        return self.x[:3].copy()
+
+    def get_velocity(self):
+        return self.x[3:6].copy()
+
+    def get_yaw(self):
+        return float(self.x[6])
+
+    def normalize_angle(self, angle):
+        """
+        Normalize angle to [-pi, pi].
+        """
+
+        return (angle + np.pi) % (2 * np.pi) - np.pi

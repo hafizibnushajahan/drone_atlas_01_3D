@@ -1,0 +1,168 @@
+import numpy as np
+
+
+class SimpleQuadcopter:
+    """
+    Simplified 3D quadcopter physics model.
+
+    State:
+        [x, y, z, vx, vy, vz, roll, pitch, yaw]
+
+    Control:
+        [thrust, roll_rate, pitch_rate, yaw_rate]
+
+    Notes:
+        - thrust acts along the drone body z-axis
+        - roll/pitch/yaw are updated directly from commanded rates
+        - this is a simplified model, not full motor-level dynamics
+    """
+
+    def __init__(
+        self,
+        mass=1.0,
+        gravity=9.81,
+        state=None
+    ):
+        self.mass = mass
+        self.gravity = gravity
+
+        if state is None:
+            state = [
+                0.0, 0.0, 0.0,   # position x, y, z
+                0.0, 0.0, 0.0,   # velocity vx, vy, vz
+                0.0, 0.0, 0.0    # roll, pitch, yaw
+            ]
+
+        self.state = np.array(state, dtype=float)
+
+    def step(self, control, dt, wind=np.array([0.0, 0.0, 0.0])):
+        """
+        Advance quadcopter state by one timestep.
+
+        control:
+            [thrust, roll_rate, pitch_rate, yaw_rate]
+
+        dt:
+            timestep
+
+        wind:
+            external disturbance force [wx, wy, wz]
+        """
+
+        x, y, z, vx, vy, vz, roll, pitch, yaw = self.state
+
+        thrust, roll_rate, pitch_rate, yaw_rate = control
+
+        roll += roll_rate * dt
+        pitch += pitch_rate * dt
+        yaw += yaw_rate * dt
+
+        roll = self.normalize_angle(roll)
+        pitch = self.normalize_angle(pitch)
+        yaw = self.normalize_angle(yaw)
+
+        thrust_world = self.body_thrust_to_world(
+            thrust=thrust,
+            roll=roll,
+            pitch=pitch,
+            yaw=yaw
+        )
+
+        gravity_force = np.array([0.0, 0.0, -self.mass * self.gravity])
+
+        total_force = thrust_world + gravity_force + wind
+
+        acceleration = total_force / self.mass
+
+        vx += acceleration[0] * dt
+        vy += acceleration[1] * dt
+        vz += acceleration[2] * dt
+
+        x += vx * dt
+        y += vy * dt
+        z += vz * dt
+
+        if z < 0.0:
+            z = 0.0
+            vz = 0.0
+
+        self.state = np.array([
+            x, y, z,
+            vx, vy, vz,
+            roll, pitch, yaw
+        ])
+
+        return self.state.copy()
+
+    def body_thrust_to_world(self, thrust, roll, pitch, yaw):
+        """
+        Convert body-frame upward thrust into world-frame force.
+
+        Body thrust direction:
+            [0, 0, thrust]
+        """
+
+        rotation = self.rotation_matrix(
+            roll=roll,
+            pitch=pitch,
+            yaw=yaw
+        )
+
+        thrust_body = np.array([0.0, 0.0, thrust])
+
+        thrust_world = rotation @ thrust_body
+
+        return thrust_world
+
+    def rotation_matrix(self, roll, pitch, yaw):
+        """
+        Rotation matrix from body frame to world frame.
+
+        Uses ZYX Euler convention:
+            R = Rz(yaw) @ Ry(pitch) @ Rx(roll)
+        """
+
+        cr = np.cos(roll)
+        sr = np.sin(roll)
+
+        cp = np.cos(pitch)
+        sp = np.sin(pitch)
+
+        cy = np.cos(yaw)
+        sy = np.sin(yaw)
+
+        rx = np.array([
+            [1, 0, 0],
+            [0, cr, -sr],
+            [0, sr, cr]
+        ])
+
+        ry = np.array([
+            [cp, 0, sp],
+            [0, 1, 0],
+            [-sp, 0, cp]
+        ])
+
+        rz = np.array([
+            [cy, -sy, 0],
+            [sy, cy, 0],
+            [0, 0, 1]
+        ])
+
+        return rz @ ry @ rx
+
+    def normalize_angle(self, angle):
+        """
+        Normalize angle to [-pi, pi].
+        """
+
+        return (angle + np.pi) % (2 * np.pi) - np.pi
+
+    def get_position(self):
+        return self.state[:3].copy()
+
+    def get_velocity(self):
+        return self.state[3:6].copy()
+
+    def get_attitude(self):
+        return self.state[6:9].copy()

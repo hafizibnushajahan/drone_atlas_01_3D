@@ -1,0 +1,311 @@
+import heapq
+import numpy as np
+
+
+class AStarPlanner3D:
+    """
+    Grid-based 3D A* planner.
+
+    Input:
+        start position [x, y, z]
+        goal position  [x, y, z]
+        World3D object
+
+    Output:
+        path as continuous 3D waypoints:
+            [[x0, y0, z0],
+             [x1, y1, z1],
+             ...]
+    """
+
+    def __init__(
+        self,
+        resolution=0.5,
+        robot_radius=0.3,
+        allow_diagonal=True
+    ):
+        self.resolution = resolution
+        self.robot_radius = robot_radius
+        self.allow_diagonal = allow_diagonal
+
+    def plan(self, start, goal, world):
+        """
+        Compute obstacle-safe 3D path from start to goal.
+        """
+
+        start = np.asarray(start, dtype=float)
+        goal = np.asarray(goal, dtype=float)
+
+        start_idx = self.position_to_grid(start, world)
+        goal_idx = self.position_to_grid(goal, world)
+
+        if not self.is_valid_index(start_idx, world):
+            print("A* 3D failed: start is invalid or in collision.")
+            return None
+
+        if not self.is_valid_index(goal_idx, world):
+            print("A* 3D failed: goal is invalid or in collision.")
+            return None
+
+        open_set = []
+        heapq.heappush(
+            open_set,
+            (
+                0.0,
+                start_idx
+            )
+        )
+
+        came_from = {}
+
+        g_score = {
+            start_idx: 0.0
+        }
+
+        f_score = {
+            start_idx: self.heuristic(start_idx, goal_idx)
+        }
+
+        visited = set()
+
+        while open_set:
+            _, current = heapq.heappop(open_set)
+
+            if current in visited:
+                continue
+
+            visited.add(current)
+
+            if current == goal_idx:
+                path_indices = self.reconstruct_path(
+                    came_from=came_from,
+                    current=current
+                )
+
+                path = self.grid_path_to_positions(
+                    path_indices=path_indices,
+                    world=world
+                )
+
+                return self.smooth_path(path)
+
+            for neighbor in self.get_neighbors(current):
+
+                if neighbor in visited:
+                    continue
+
+                if not self.is_valid_index(neighbor, world):
+                    continue
+
+                movement_cost = self.distance_between_indices(
+                    current,
+                    neighbor
+                )
+
+                tentative_g_score = g_score[current] + movement_cost
+
+                if (
+                    neighbor not in g_score
+                    or tentative_g_score < g_score[neighbor]
+                ):
+                    came_from[neighbor] = current
+                    g_score[neighbor] = tentative_g_score
+
+                    estimated_total_cost = (
+                        tentative_g_score
+                        + self.heuristic(neighbor, goal_idx)
+                    )
+
+                    f_score[neighbor] = estimated_total_cost
+
+                    heapq.heappush(
+                        open_set,
+                        (
+                            estimated_total_cost,
+                            neighbor
+                        )
+                    )
+
+        print("A* 3D failed: no path found.")
+        return None
+
+    def position_to_grid(self, position, world):
+        """
+        Convert continuous 3D position to grid index.
+        """
+
+        x, y, z = position
+
+        ix = int(round((x - world.xlim[0]) / self.resolution))
+        iy = int(round((y - world.ylim[0]) / self.resolution))
+        iz = int(round((z - world.zlim[0]) / self.resolution))
+
+        return (ix, iy, iz)
+
+    def grid_to_position(self, index, world):
+        """
+        Convert grid index to continuous 3D position.
+        """
+
+        ix, iy, iz = index
+
+        x = world.xlim[0] + ix * self.resolution
+        y = world.ylim[0] + iy * self.resolution
+        z = world.zlim[0] + iz * self.resolution
+
+        return np.array([x, y, z], dtype=float)
+
+    def is_valid_index(self, index, world):
+        """
+        Check whether a grid index is inside bounds and collision-free.
+        """
+
+        position = self.grid_to_position(index, world)
+
+        return not world.check_collision(
+            position=position,
+            robot_radius=self.robot_radius
+        )
+
+    def get_neighbors(self, index):
+        """
+        Get neighboring grid cells.
+
+        If allow_diagonal=True:
+            uses 26-connected 3D grid.
+
+        If allow_diagonal=False:
+            uses 6-connected 3D grid.
+        """
+
+        ix, iy, iz = index
+
+        neighbors = []
+
+        if self.allow_diagonal:
+            for dx in [-1, 0, 1]:
+                for dy in [-1, 0, 1]:
+                    for dz in [-1, 0, 1]:
+
+                        if dx == 0 and dy == 0 and dz == 0:
+                            continue
+
+                        neighbors.append(
+                            (
+                                ix + dx,
+                                iy + dy,
+                                iz + dz
+                            )
+                        )
+        else:
+            directions = [
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            ]
+
+            for dx, dy, dz in directions:
+                neighbors.append(
+                    (
+                        ix + dx,
+                        iy + dy,
+                        iz + dz
+                    )
+                )
+
+        return neighbors
+
+    def distance_between_indices(self, a, b):
+        """
+        Movement cost between adjacent grid indices.
+        """
+
+        a = np.asarray(a, dtype=float)
+        b = np.asarray(b, dtype=float)
+
+        return np.linalg.norm(a - b) * self.resolution
+
+    def heuristic(self, a, b):
+        """
+        Euclidean distance heuristic.
+        """
+
+        a = np.asarray(a, dtype=float)
+        b = np.asarray(b, dtype=float)
+
+        return np.linalg.norm(a - b) * self.resolution
+
+    def reconstruct_path(self, came_from, current):
+        """
+        Reconstruct path from goal back to start.
+        """
+
+        path = [current]
+
+        while current in came_from:
+            current = came_from[current]
+            path.append(current)
+
+        path.reverse()
+
+        return path
+
+    def grid_path_to_positions(self, path_indices, world):
+        """
+        Convert list of grid indices to continuous 3D path.
+        """
+
+        positions = [
+            self.grid_to_position(index, world)
+            for index in path_indices
+        ]
+
+        return np.array(positions)
+
+    def smooth_path(self, path):
+        """
+        Light waypoint reduction.
+
+        Keeps:
+            - first point
+            - direction-change points
+            - final point
+        """
+
+        if path is None:
+            return None
+
+        if len(path) <= 2:
+            return path
+
+        smoothed = [path[0]]
+
+        previous_direction = None
+
+        for i in range(1, len(path) - 1):
+            direction = path[i + 1] - path[i]
+            norm = np.linalg.norm(direction)
+
+            if norm <= 1e-8:
+                continue
+
+            direction = direction / norm
+
+            if previous_direction is None:
+                previous_direction = direction
+                continue
+
+            if not np.allclose(
+                direction,
+                previous_direction,
+                atol=1e-3
+            ):
+                smoothed.append(path[i])
+                previous_direction = direction
+
+        smoothed.append(path[-1])
+
+        return np.array(smoothed)

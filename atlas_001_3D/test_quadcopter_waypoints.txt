@@ -1,0 +1,720 @@
+import numpy as np
+import matplotlib.pyplot as plt
+
+from Physics_quadcopter import SimpleQuadcopter
+from Controller_Quadcopter import QuadcopterController
+from Controller_Quadcopter_APF import QuadcopterAPFController
+
+from World_3D import World3D
+from Planning.AStarPlanner3D import AStarPlanner3D
+from Planning.MPCController3D import MPCController3D
+
+from Sensors_3D.GPS_3D import GPS3D
+from Sensors_3D.IMU_3D import IMU3D
+from Sensors_3D.Barometer import Barometer
+from Sensors_3D.Compass_3D import Compass3D
+
+from Estimation.KalmanFilter3D import KalmanFilter3D
+from Learning.LearnedQuadcopterPhysics import LearnedQuadcopterPhysics
+
+from Visualize_Quadcopter import animate_quadcopter_trajectory
+from Visualize_Quadcopter import draw_obstacles
+
+
+def angle_error(a, b):
+    """
+    Smallest signed angle error.
+    """
+
+    return (a - b + np.pi) % (2 * np.pi) - np.pi
+
+
+dt = 0.01
+steps = 7000
+
+mass = 1.0
+gravity = 9.81
+
+start_position = np.array([0.0, 0.0, 1.0])
+goal_position = np.array([7.0, 7.0, 5.0])
+
+world = World3D(
+    goal=goal_position,
+    wind=[0.0, 0.0, 0.0],
+
+    obstacles=[
+        # [x_min, y_min, z_min, width, depth, height]
+        [2.0, 2.0, 0.0, 2.0, 2.0, 5.0],
+        [5.0, 4.0, 0.0, 1.5, 2.0, 4.0],
+    ],
+
+    xlim=(-1.0, 8.0),
+    ylim=(-1.0, 8.0),
+    zlim=(0.0, 7.0)
+)
+
+planner = AStarPlanner3D(
+    resolution=0.5,
+    robot_radius=0.8,
+    allow_diagonal=True
+)
+
+planned_path = planner.plan(
+    start=start_position,
+    goal=goal_position,
+    world=world
+)
+
+if planned_path is None:
+    raise RuntimeError("A* 3D failed to find a path.")
+
+waypoints = planned_path
+
+print("===== A* 3D Planned Path =====")
+print("Number of waypoints:", len(waypoints))
+for i, waypoint in enumerate(waypoints):
+    print(i, waypoint)
+
+
+drone = SimpleQuadcopter(
+    mass=mass,
+    gravity=gravity,
+    state=[
+        start_position[0], start_position[1], start_position[2],
+        0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0
+    ]
+)
+
+controller = QuadcopterController(
+    mass=mass,
+    gravity=gravity,
+
+    kp_z=8.0,
+    kd_z=5.0,
+
+    # Gentler horizontal gains for MPC-blended flight
+    kp_xy=0.35,
+    kd_xy=1.0,
+
+    kp_attitude=4.0,
+    kp_yaw=2.0,
+
+    max_tilt=0.35,
+    max_rate=1.0,
+    min_thrust=0.0,
+    max_thrust=20.0,
+
+    desired_yaw=0.0
+)
+
+apf_controller = QuadcopterAPFController(
+    attractive_gain=2.0,
+    repulsive_gain=1.0,
+    influence_distance=1.0,
+    local_goal_distance=1.2,
+    max_repulsive_force=2.0,
+    z_repulsion_gain=0.3
+)
+
+learned_physics = LearnedQuadcopterPhysics()
+
+mpc_controller = MPCController3D(
+    learned_physics=learned_physics,
+
+    mass=mass,
+    gravity=gravity,
+
+    horizon=10,
+    num_candidates=100,
+
+    min_thrust=5.0,
+    max_thrust=16.0,
+    max_rate=0.8,
+
+    goal_weight=8.0,
+    obstacle_weight=1200.0,
+    effort_weight=0.15,
+    speed_weight=2.0,
+    attitude_weight=3.0,
+    altitude_weight=3.0,
+    progress_weight=2.0,
+
+    robot_radius=0.5,
+    safety_distance=1.2,
+
+    random_seed=42
+)
+
+gps = GPS3D(
+    noise_std=0.15,
+    enabled=True,
+    random_seed=42
+)
+
+imu = IMU3D(
+    noise_std=0.05,
+    enabled=True,
+    random_seed=42
+)
+
+barometer = Barometer(
+    noise_std=0.05,
+    enabled=True,
+    random_seed=42
+)
+
+compass = Compass3D(
+    noise_std=0.02,
+    enabled=True,
+    random_seed=42
+)
+
+kf = KalmanFilter3D(
+    dt=dt,
+    process_noise=0.05,
+    gps_noise=gps.noise_std,
+    barometer_noise=barometer.noise_std,
+    compass_noise=compass.noise_std
+)
+
+kf.set_state([
+    start_position[0], start_position[1], start_position[2],
+    0.0, 0.0, 0.0,
+    0.0
+])
+
+
+# Skip waypoint 0 if it is the start position.
+current_waypoint_index = 1 if len(waypoints) > 1 else 0
+
+waypoint_tolerance = 0.9
+speed_tolerance = 1.2
+robot_radius = 0.5
+
+# MPC should correct PID, not fully replace it.
+mpc_blend = 0.10
+
+trajectory = []
+estimated_trajectory = []
+gps_history = []
+barometer_history = []
+compass_history = []
+
+control_history = []
+nominal_control_history = []
+raw_mpc_control_history = []
+
+waypoint_history = []
+local_goal_history = []
+waypoint_index_history = []
+obstacle_history = []
+
+gps_errors = []
+kalman_position_errors = []
+barometer_errors = []
+kalman_altitude_errors = []
+compass_errors = []
+kalman_yaw_errors = []
+
+distance_to_goal_history = []
+nearest_obstacle_history = []
+
+collision_index = None
+goal_reached = False
+
+for step in range(steps):
+
+    world.update(dt)
+
+    true_state = drone.state.copy()
+
+    true_position = true_state[:3]
+    true_velocity = true_state[3:6]
+    true_roll = true_state[6]
+    true_pitch = true_state[7]
+    true_yaw = true_state[8]
+
+    gps_measurement = gps.measure(true_position)
+    imu_measurement = imu.measure(true_velocity, dt)
+    barometer_measurement = barometer.measure(true_position[2])
+    compass_measurement = compass.measure(true_yaw)
+
+    estimated_state_7d = kf.step(
+        gps_measurement=gps_measurement,
+        acceleration=imu_measurement,
+        altitude_measurement=barometer_measurement,
+        yaw_measurement=compass_measurement
+    )
+
+    # KalmanFilter3D estimates:
+    # [x, y, z, vx, vy, vz, yaw]
+    #
+    # QuadcopterController expects:
+    # [x, y, z, vx, vy, vz, roll, pitch, yaw]
+    #
+    # For now, roll and pitch come from true drone attitude.
+    # Later, we can add gyro/attitude estimation.
+    estimated_state_for_controller = np.array([
+        estimated_state_7d[0],
+        estimated_state_7d[1],
+        estimated_state_7d[2],
+        estimated_state_7d[3],
+        estimated_state_7d[4],
+        estimated_state_7d[5],
+        true_roll,
+        true_pitch,
+        estimated_state_7d[6]
+    ])
+
+    estimated_position = estimated_state_for_controller[:3]
+    estimated_velocity = estimated_state_for_controller[3:6]
+
+    current_waypoint = waypoints[current_waypoint_index]
+
+    distance_to_waypoint = np.linalg.norm(
+        current_waypoint - estimated_position
+    )
+
+    estimated_speed = np.linalg.norm(estimated_velocity)
+
+    if (
+        distance_to_waypoint < waypoint_tolerance
+        and estimated_speed < speed_tolerance
+        and current_waypoint_index < len(waypoints) - 1
+    ):
+        current_waypoint_index += 1
+        current_waypoint = waypoints[current_waypoint_index]
+
+        print(
+            "Switching to A* waypoint",
+            current_waypoint_index,
+            ":",
+            current_waypoint
+        )
+
+    local_goal = apf_controller.compute_local_goal(
+        state=estimated_state_for_controller,
+        goal_position=current_waypoint,
+        world=world
+    )
+
+    nominal_control = controller.compute_control(
+        state=estimated_state_for_controller,
+        goal_position=local_goal
+    )
+
+    raw_mpc_control = mpc_controller.compute_control(
+        state=estimated_state_for_controller,
+        goal_position=local_goal,
+        world=world,
+        nominal_control=nominal_control
+    )
+
+    # Safety blend:
+    # PID is the stable controller.
+    # MPC is a learned-model correction layer.
+    control = (
+        (1.0 - mpc_blend) * nominal_control
+        + mpc_blend * raw_mpc_control
+    )
+
+    control[0] = np.clip(control[0], 5.0, 15.0)
+    control[1] = np.clip(control[1], -0.6, 0.6)
+    control[2] = np.clip(control[2], -0.6, 0.6)
+    control[3] = np.clip(control[3], -0.6, 0.6)
+
+    new_state = drone.step(
+        control=control,
+        dt=dt,
+        wind=world.wind
+    )
+
+    trajectory.append(new_state.copy())
+    estimated_trajectory.append(estimated_state_for_controller.copy())
+
+    gps_history.append(gps_measurement.copy())
+    barometer_history.append(barometer_measurement)
+    compass_history.append(compass_measurement)
+
+    control_history.append(control.copy())
+    nominal_control_history.append(nominal_control.copy())
+    raw_mpc_control_history.append(raw_mpc_control.copy())
+
+    waypoint_history.append(current_waypoint.copy())
+    local_goal_history.append(local_goal.copy())
+    waypoint_index_history.append(current_waypoint_index)
+
+    obstacle_history.append([
+        obs.copy() if hasattr(obs, "copy") else list(obs)
+        for obs in world.get_obstacles()
+    ])
+
+    gps_error = np.linalg.norm(gps_measurement - true_position)
+
+    kalman_position_error = np.linalg.norm(
+        estimated_state_7d[:3] - true_position
+    )
+
+    barometer_error = abs(
+        barometer_measurement - true_position[2]
+    )
+
+    kalman_altitude_error = abs(
+        estimated_state_7d[2] - true_position[2]
+    )
+
+    compass_error = abs(
+        angle_error(compass_measurement, true_yaw)
+    )
+
+    kalman_yaw_error = abs(
+        angle_error(estimated_state_7d[6], true_yaw)
+    )
+
+    gps_errors.append(gps_error)
+    kalman_position_errors.append(kalman_position_error)
+
+    barometer_errors.append(barometer_error)
+    kalman_altitude_errors.append(kalman_altitude_error)
+
+    compass_errors.append(compass_error)
+    kalman_yaw_errors.append(kalman_yaw_error)
+
+    distance_to_goal = np.linalg.norm(
+        goal_position - new_state[:3]
+    )
+
+    nearest_obstacle_distance = world.nearest_obstacle_distance(
+        new_state[:3]
+    )
+
+    distance_to_goal_history.append(distance_to_goal)
+    nearest_obstacle_history.append(nearest_obstacle_distance)
+
+    if world.check_collision(
+        position=new_state[:3],
+        robot_radius=robot_radius
+    ):
+        collision_index = step
+        print("Collision detected at step:", step)
+        break
+
+    final_speed = np.linalg.norm(new_state[3:6])
+
+    if (
+        current_waypoint_index == len(waypoints) - 1
+        and distance_to_goal < waypoint_tolerance
+        and final_speed < speed_tolerance
+    ):
+        goal_reached = True
+        print("Final goal reached at step:", step)
+        break
+
+
+trajectory = np.array(trajectory)
+estimated_trajectory = np.array(estimated_trajectory)
+gps_history = np.array(gps_history)
+barometer_history = np.array(barometer_history)
+compass_history = np.array(compass_history)
+
+control_history = np.array(control_history)
+nominal_control_history = np.array(nominal_control_history)
+raw_mpc_control_history = np.array(raw_mpc_control_history)
+
+waypoint_history = np.array(waypoint_history)
+local_goal_history = np.array(local_goal_history)
+waypoint_index_history = np.array(waypoint_index_history)
+
+gps_errors = np.array(gps_errors)
+kalman_position_errors = np.array(kalman_position_errors)
+barometer_errors = np.array(barometer_errors)
+kalman_altitude_errors = np.array(kalman_altitude_errors)
+compass_errors = np.array(compass_errors)
+kalman_yaw_errors = np.array(kalman_yaw_errors)
+
+distance_to_goal_history = np.array(distance_to_goal_history)
+nearest_obstacle_history = np.array(nearest_obstacle_history)
+
+time = np.arange(len(trajectory)) * dt
+
+final_position = trajectory[-1, :3]
+final_velocity = trajectory[-1, 3:6]
+final_attitude = trajectory[-1, 6:9]
+
+final_estimated_position = estimated_trajectory[-1, :3]
+final_estimated_velocity = estimated_trajectory[-1, 3:6]
+final_estimated_yaw = estimated_trajectory[-1, 8]
+
+print("\n===== Full Drone Pipeline With Learned MPC =====")
+print("Goal reached:", goal_reached)
+print("Collision index:", collision_index)
+print("Final true position:", final_position)
+print("Final estimated position:", final_estimated_position)
+print("Final true velocity:", final_velocity)
+print("Final estimated velocity:", final_estimated_velocity)
+print("Final true attitude [roll, pitch, yaw]:", final_attitude)
+print("Final estimated yaw:", final_estimated_yaw)
+print("Final waypoint index:", current_waypoint_index)
+print("Final goal:", goal_position)
+print("Position error to goal:", np.linalg.norm(goal_position - final_position))
+print("Estimation position error:", np.linalg.norm(final_estimated_position - final_position))
+print("Speed:", np.linalg.norm(final_velocity))
+print("Nearest obstacle distance:", world.nearest_obstacle_distance(final_position))
+
+print("\n===== Sensor Fusion Metrics =====")
+print("Average GPS position error:", np.mean(gps_errors))
+print("Average Kalman position error:", np.mean(kalman_position_errors))
+print("Average barometer altitude error:", np.mean(barometer_errors))
+print("Average Kalman altitude error:", np.mean(kalman_altitude_errors))
+print("Average compass yaw error:", np.mean(compass_errors))
+print("Average Kalman yaw error:", np.mean(kalman_yaw_errors))
+
+print("\n===== Learned MPC Metrics =====")
+print("MPC blend:", mpc_blend)
+print("Final blended control:", control_history[-1])
+print("Final nominal PID control:", nominal_control_history[-1])
+print("Final raw MPC control:", raw_mpc_control_history[-1])
+
+
+# ------------------------------------------------------------
+# Static plots
+# ------------------------------------------------------------
+
+plt.figure()
+plt.plot(time, trajectory[:, 0], label="True x")
+plt.plot(time, estimated_trajectory[:, 0], linestyle="--", label="Estimated x")
+plt.plot(time, trajectory[:, 1], label="True y")
+plt.plot(time, estimated_trajectory[:, 1], linestyle="--", label="Estimated y")
+plt.plot(time, trajectory[:, 2], label="True z")
+plt.plot(time, estimated_trajectory[:, 2], linestyle="--", label="Estimated z")
+plt.xlabel("Time (s)")
+plt.ylabel("Position")
+plt.title("True vs Estimated Quadcopter Position")
+plt.grid(True)
+plt.legend()
+
+
+plt.figure()
+plt.plot(time, distance_to_goal_history)
+plt.xlabel("Time (s)")
+plt.ylabel("Distance to goal")
+plt.title("Distance to Final Goal")
+plt.grid(True)
+
+
+plt.figure()
+plt.plot(time, nearest_obstacle_history)
+plt.axhline(robot_radius, linestyle="--", label="Robot radius")
+plt.axhline(1.2, linestyle="--", label="MPC safety distance")
+plt.xlabel("Time (s)")
+plt.ylabel("Nearest obstacle distance")
+plt.title("Nearest Obstacle Distance")
+plt.grid(True)
+plt.legend()
+
+
+plt.figure()
+plt.plot(time, gps_errors, label="GPS position error")
+plt.plot(time, kalman_position_errors, label="Kalman position error")
+plt.xlabel("Time (s)")
+plt.ylabel("Position error")
+plt.title("GPS Error vs Kalman Position Error")
+plt.grid(True)
+plt.legend()
+
+
+plt.figure()
+plt.plot(time, trajectory[:, 2], label="True altitude")
+plt.plot(time, barometer_history, linestyle=":", label="Barometer")
+plt.plot(time, estimated_trajectory[:, 2], linestyle="--", label="Kalman altitude")
+plt.xlabel("Time (s)")
+plt.ylabel("Altitude z")
+plt.title("Altitude Estimation During Flight")
+plt.grid(True)
+plt.legend()
+
+
+plt.figure()
+plt.plot(time, trajectory[:, 8], label="True yaw")
+plt.plot(time, compass_history, linestyle=":", label="Compass yaw")
+plt.plot(time, estimated_trajectory[:, 8], linestyle="--", label="Kalman yaw")
+plt.xlabel("Time (s)")
+plt.ylabel("Yaw angle")
+plt.title("Yaw Estimation During Flight")
+plt.grid(True)
+plt.legend()
+
+
+plt.figure()
+plt.plot(trajectory[:, 0], trajectory[:, 1], label="True XY trajectory")
+plt.plot(
+    estimated_trajectory[:, 0],
+    estimated_trajectory[:, 1],
+    linestyle="--",
+    label="Estimated XY trajectory"
+)
+plt.plot(
+    waypoints[:, 0],
+    waypoints[:, 1],
+    linestyle=":",
+    marker="x",
+    label="A* waypoint path"
+)
+plt.plot(
+    local_goal_history[:, 0],
+    local_goal_history[:, 1],
+    linestyle="--",
+    label="APF local goal path"
+)
+
+for i, waypoint in enumerate(waypoints):
+    plt.text(
+        waypoint[0],
+        waypoint[1],
+        f" {i}"
+    )
+
+for i, obs in enumerate(world.get_obstacles()):
+    ox, oy, oz, width, depth, height = obs
+
+    rectangle_x = [
+        ox,
+        ox + width,
+        ox + width,
+        ox,
+        ox
+    ]
+
+    rectangle_y = [
+        oy,
+        oy,
+        oy + depth,
+        oy + depth,
+        oy
+    ]
+
+    plt.plot(
+        rectangle_x,
+        rectangle_y,
+        linewidth=2,
+        label="Obstacle footprint" if i == 0 else None
+    )
+
+plt.xlabel("x")
+plt.ylabel("y")
+plt.title("A* + APF + Sensor Fusion + Learned MPC XY Path")
+plt.axis("equal")
+plt.grid(True)
+plt.legend()
+
+
+fig = plt.figure()
+ax = fig.add_subplot(111, projection="3d")
+
+ax.set_xlim(world.xlim)
+ax.set_ylim(world.ylim)
+ax.set_zlim(world.zlim)
+
+ax.set_xlabel("x")
+ax.set_ylabel("y")
+ax.set_zlabel("z")
+ax.set_title("3D Drone Path With Learned MPC")
+
+draw_obstacles(
+    ax=ax,
+    obstacles=world.get_obstacles()
+)
+
+ax.plot(
+    trajectory[:, 0],
+    trajectory[:, 1],
+    trajectory[:, 2],
+    label="True 3D trajectory"
+)
+
+ax.plot(
+    estimated_trajectory[:, 0],
+    estimated_trajectory[:, 1],
+    estimated_trajectory[:, 2],
+    linestyle="--",
+    label="Estimated 3D trajectory"
+)
+
+ax.plot(
+    waypoints[:, 0],
+    waypoints[:, 1],
+    waypoints[:, 2],
+    linestyle=":",
+    marker="x",
+    label="A* waypoints"
+)
+
+ax.scatter(
+    [start_position[0]],
+    [start_position[1]],
+    [start_position[2]],
+    marker="o",
+    s=80,
+    label="Start"
+)
+
+ax.scatter(
+    [goal_position[0]],
+    [goal_position[1]],
+    [goal_position[2]],
+    marker="x",
+    s=100,
+    label="Goal"
+)
+
+ax.legend()
+
+
+plt.figure()
+plt.plot(time, control_history[:, 0], label="Blended thrust")
+plt.plot(time, nominal_control_history[:, 0], linestyle="--", label="PID thrust")
+plt.plot(time, raw_mpc_control_history[:, 0], linestyle=":", label="Raw MPC thrust")
+plt.axhline(mass * gravity, linestyle="-.", label="Hover thrust")
+plt.xlabel("Time (s)")
+plt.ylabel("Thrust")
+plt.title("PID vs Raw MPC vs Blended Thrust")
+plt.grid(True)
+plt.legend()
+
+
+plt.figure()
+plt.plot(time, control_history[:, 1], label="Blended roll_rate")
+plt.plot(time, control_history[:, 2], label="Blended pitch_rate")
+plt.plot(time, control_history[:, 3], label="Blended yaw_rate")
+plt.xlabel("Time (s)")
+plt.ylabel("Rate command")
+plt.title("Blended MPC Rate Commands")
+plt.grid(True)
+plt.legend()
+
+
+plt.figure()
+plt.plot(time, trajectory[:, 6], label="Roll")
+plt.plot(time, trajectory[:, 7], label="Pitch")
+plt.plot(time, trajectory[:, 8], label="Yaw")
+plt.xlabel("Time (s)")
+plt.ylabel("Angle (rad)")
+plt.title("Quadcopter True Attitude")
+plt.grid(True)
+plt.legend()
+
+
+# ------------------------------------------------------------
+# Animation
+# ------------------------------------------------------------
+
+animate_quadcopter_trajectory(
+    trajectory=trajectory[::10],
+    waypoints=waypoints,
+    waypoint_history=local_goal_history[::10],
+    world=world,
+    obstacle_history=obstacle_history[::10],
+    interval=20,
+    trail_length=30
+)

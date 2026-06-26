@@ -1,0 +1,172 @@
+import numpy as np
+
+
+class QuadcopterController:
+    """
+    Simplified PID-style quadcopter controller.
+
+    Input:
+        state:
+            [x, y, z, vx, vy, vz, roll, pitch, yaw]
+
+        goal_position:
+            [goal_x, goal_y, goal_z]
+
+    Output:
+        control:
+            [thrust, roll_rate, pitch_rate, yaw_rate]
+
+    Control idea:
+        - altitude error controls thrust
+        - x/y position error controls desired pitch/roll
+        - attitude error controls roll_rate and pitch_rate
+        - yaw is stabilized to desired_yaw
+    """
+
+    def __init__(
+        self,
+        mass=1.0,
+        gravity=9.81,
+
+        kp_z=8.0,
+        kd_z=5.0,
+
+        kp_xy=0.4,
+        kd_xy=0.8,
+
+        kp_attitude=4.0,
+
+        kp_yaw=2.0,
+
+        max_tilt=0.4,
+        max_rate=1.5,
+        min_thrust=0.0,
+        max_thrust=20.0,
+
+        desired_yaw=0.0
+    ):
+        self.mass = mass
+        self.gravity = gravity
+
+        self.kp_z = kp_z
+        self.kd_z = kd_z
+
+        self.kp_xy = kp_xy
+        self.kd_xy = kd_xy
+
+        self.kp_attitude = kp_attitude
+        self.kp_yaw = kp_yaw
+
+        self.max_tilt = max_tilt
+        self.max_rate = max_rate
+
+        self.min_thrust = min_thrust
+        self.max_thrust = max_thrust
+
+        self.desired_yaw = desired_yaw
+
+    def compute_control(self, state, goal_position):
+        """
+        Compute quadcopter control command.
+
+        state:
+            [x, y, z, vx, vy, vz, roll, pitch, yaw]
+
+        goal_position:
+            [goal_x, goal_y, goal_z]
+        """
+
+        state = np.asarray(state, dtype=float)
+        goal_position = np.asarray(goal_position, dtype=float)
+
+        x, y, z, vx, vy, vz, roll, pitch, yaw = state
+        goal_x, goal_y, goal_z = goal_position
+
+        # -------------------------
+        # Altitude control
+        # -------------------------
+        z_error = goal_z - z
+        vz_error = -vz
+
+        thrust = self.mass * self.gravity
+        thrust += self.kp_z * z_error
+        thrust += self.kd_z * vz_error
+
+        thrust = np.clip(
+            thrust,
+            self.min_thrust,
+            self.max_thrust
+        )
+
+        # -------------------------
+        # Horizontal position control
+        # -------------------------
+        x_error = goal_x - x
+        y_error = goal_y - y
+
+        vx_error = -vx
+        vy_error = -vy
+
+        desired_ax = self.kp_xy * x_error + self.kd_xy * vx_error
+        desired_ay = self.kp_xy * y_error + self.kd_xy * vy_error
+
+        # Small-angle approximation:
+        # pitch controls x acceleration
+        # roll controls y acceleration
+        desired_pitch = desired_ax / self.gravity
+        desired_roll = -desired_ay / self.gravity
+
+        desired_pitch = np.clip(
+            desired_pitch,
+            -self.max_tilt,
+            self.max_tilt
+        )
+
+        desired_roll = np.clip(
+            desired_roll,
+            -self.max_tilt,
+            self.max_tilt
+        )
+
+        # -------------------------
+        # Attitude control
+        # -------------------------
+        roll_error = desired_roll - roll
+        pitch_error = desired_pitch - pitch
+        yaw_error = self.angle_error(self.desired_yaw, yaw)
+
+        roll_rate = self.kp_attitude * roll_error
+        pitch_rate = self.kp_attitude * pitch_error
+        yaw_rate = self.kp_yaw * yaw_error
+
+        roll_rate = np.clip(
+            roll_rate,
+            -self.max_rate,
+            self.max_rate
+        )
+
+        pitch_rate = np.clip(
+            pitch_rate,
+            -self.max_rate,
+            self.max_rate
+        )
+
+        yaw_rate = np.clip(
+            yaw_rate,
+            -self.max_rate,
+            self.max_rate
+        )
+
+        return np.array([
+            thrust,
+            roll_rate,
+            pitch_rate,
+            yaw_rate
+        ])
+
+    def angle_error(self, target, current):
+        """
+        Smallest signed angular error.
+        """
+
+        return (target - current + np.pi) % (2 * np.pi) - np.pi

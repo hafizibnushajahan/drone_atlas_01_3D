@@ -1,0 +1,52 @@
+import numpy as np
+
+
+class GPS3D:
+    """
+    Simulated 3D GPS sensor.
+
+    Measures 3D position with Gaussian noise.
+
+    Input:
+        true_position:
+            [x, y, z]
+
+    Output:
+        noisy_position:
+            [x_noisy, y_noisy, z_noisy]
+    """
+
+    def __init__(
+        self,
+        noise_std=0.15,
+        enabled=True,
+        random_seed=None
+    ):
+        self.noise_std = noise_std
+        self.enabled = enabled
+        self.rng = np.random.default_rng(random_seed)
+
+    def measure(self, true_position):
+        """
+        Return noisy 3D position measurement.
+        """
+
+        true_position = np.asarray(true_position, dtype=float)
+
+        if true_position.shape[0] != 3:
+            raise ValueError(
+                "GPS3D expected true_position with shape [3]: [x, y, z]"
+            )
+
+        if not self.enabled:
+            return true_position.copy()
+
+        noise = self.rng.normal(
+            loc=0.0,
+            scale=self.noise_std,
+            size=3
+        )
+
+        measurement = true_position + noise
+
+        return measurement

@@ -1,0 +1,443 @@
+import numpy as np
+
+
+class MPCController3D:
+    """
+    Learning-based 3D MPC controller for the simplified quadcopter.
+
+    Uses LearnedQuadcopterPhysics to simulate candidate controls forward
+    and chooses the control with the lowest predicted cost.
+
+    State:
+        [x, y, z,
+         vx, vy, vz,
+         roll, pitch, yaw]
+
+    Control:
+        [thrust, roll_rate, pitch_rate, yaw_rate]
+    """
+
+    def __init__(
+        self,
+        learned_physics,
+
+        mass=1.0,
+        gravity=9.81,
+
+        horizon=15,
+        num_candidates=80,
+
+        min_thrust=0.0,
+        max_thrust=20.0,
+        max_rate=1.5,
+
+        goal_weight=10.0,
+        obstacle_weight=800.0,
+        effort_weight=0.02,
+        speed_weight=0.2,
+        attitude_weight=0.5,
+        altitude_weight=1.0,
+        progress_weight=2.0,
+
+        robot_radius=0.5,
+        safety_distance=1.0,
+
+        random_seed=42
+    ):
+        self.learned_physics = learned_physics
+
+        self.mass = mass
+        self.gravity = gravity
+
+        self.horizon = horizon
+        self.num_candidates = num_candidates
+
+        self.min_thrust = min_thrust
+        self.max_thrust = max_thrust
+        self.max_rate = max_rate
+
+        self.goal_weight = goal_weight
+        self.obstacle_weight = obstacle_weight
+        self.effort_weight = effort_weight
+        self.speed_weight = speed_weight
+        self.attitude_weight = attitude_weight
+        self.altitude_weight = altitude_weight
+        self.progress_weight = progress_weight
+
+        self.robot_radius = robot_radius
+        self.safety_distance = safety_distance
+
+        self.hover_thrust = self.mass * self.gravity
+
+        self.rng = np.random.default_rng(random_seed)
+
+    def compute_control(
+        self,
+        state,
+        goal_position,
+        world=None,
+        nominal_control=None
+    ):
+        """
+        Compute best control using random-shooting MPC.
+
+        state:
+            [x, y, z, vx, vy, vz, roll, pitch, yaw]
+
+        goal_position:
+            [goal_x, goal_y, goal_z]
+
+        world:
+            optional World3D object for obstacle/bounds cost
+
+        nominal_control:
+            optional control to sample around, usually PID/APF output
+        """
+
+        state = np.asarray(state, dtype=float)
+        goal_position = np.asarray(goal_position, dtype=float)
+
+        if state.shape[0] != 9:
+            raise ValueError(
+                "MPCController3D expected state shape [9]: "
+                "[x, y, z, vx, vy, vz, roll, pitch, yaw]"
+            )
+
+        if goal_position.shape[0] != 3:
+            raise ValueError(
+                "MPCController3D expected goal_position shape [3]"
+            )
+
+        candidate_controls = self.sample_candidate_controls(
+            nominal_control=nominal_control
+        )
+
+        best_cost = np.inf
+        best_control = candidate_controls[0]
+
+        current_distance_to_goal = np.linalg.norm(
+            state[:3] - goal_position
+        )
+
+        for control in candidate_controls:
+
+            rollout = self.learned_physics.rollout_constant_control(
+                initial_state=state,
+                control=control,
+                horizon=self.horizon
+            )
+
+            cost = self.compute_rollout_cost(
+                rollout=rollout,
+                control=control,
+                goal_position=goal_position,
+                current_distance_to_goal=current_distance_to_goal,
+                world=world
+            )
+
+            if cost < best_cost:
+                best_cost = cost
+                best_control = control
+
+        return self.clip_control(best_control)
+
+    def sample_candidate_controls(self, nominal_control=None):
+        """
+        Generate random candidate controls.
+
+        If nominal_control is provided, include it and sample around it.
+        This makes MPC act as a smart improvement layer over PID/APF.
+        """
+
+        controls = []
+
+        if nominal_control is None:
+            nominal_control = np.array([
+                self.hover_thrust,
+                0.0,
+                0.0,
+                0.0
+            ])
+        else:
+            nominal_control = np.asarray(
+                nominal_control,
+                dtype=float
+            )
+
+        controls.append(
+            self.clip_control(nominal_control)
+        )
+
+        controls.append(
+            self.clip_control(
+                np.array([
+                    self.hover_thrust,
+                    0.0,
+                    0.0,
+                    0.0
+                ])
+            )
+        )
+
+        controls.append(
+            self.clip_control(
+                np.array([
+                    self.hover_thrust + 0.8,
+                    0.0,
+                    0.0,
+                    0.0
+                ])
+            )
+        )
+
+        controls.append(
+            self.clip_control(
+                np.array([
+                    self.hover_thrust - 0.8,
+                    0.0,
+                    0.0,
+                    0.0
+                ])
+            )
+        )
+
+        controls.append(
+            self.clip_control(
+                np.array([
+                    nominal_control[0],
+                    0.0,
+                    0.0,
+                    0.0
+                ])
+            )
+        )
+
+        remaining = self.num_candidates - len(controls)
+
+        for _ in range(remaining):
+
+            if self.rng.random() < 0.80:
+                thrust = nominal_control[0] + self.rng.normal(
+                    loc=0.0,
+                    scale=1.2
+                )
+
+                roll_rate = nominal_control[1] + self.rng.normal(
+                    loc=0.0,
+                    scale=0.25
+                )
+
+                pitch_rate = nominal_control[2] + self.rng.normal(
+                    loc=0.0,
+                    scale=0.25
+                )
+
+                yaw_rate = nominal_control[3] + self.rng.normal(
+                    loc=0.0,
+                    scale=0.20
+                )
+
+            else:
+                thrust = self.rng.uniform(
+                    self.min_thrust,
+                    self.max_thrust
+                )
+
+                roll_rate = self.rng.uniform(
+                    -self.max_rate,
+                    self.max_rate
+                )
+
+                pitch_rate = self.rng.uniform(
+                    -self.max_rate,
+                    self.max_rate
+                )
+
+                yaw_rate = self.rng.uniform(
+                    -self.max_rate,
+                    self.max_rate
+                )
+
+            control = np.array([
+                thrust,
+                roll_rate,
+                pitch_rate,
+                yaw_rate
+            ])
+
+            controls.append(
+                self.clip_control(control)
+            )
+
+        return np.array(controls)
+
+    def compute_rollout_cost(
+        self,
+        rollout,
+        control,
+        goal_position,
+        current_distance_to_goal,
+        world=None
+    ):
+        """
+        Compute cost for one predicted rollout.
+        """
+
+        positions = rollout[:, :3]
+        velocities = rollout[:, 3:6]
+        attitudes = rollout[:, 6:9]
+
+        final_position = positions[-1]
+        final_velocity = velocities[-1]
+
+        final_distance_to_goal = np.linalg.norm(
+            final_position - goal_position
+        )
+
+        goal_cost = self.goal_weight * final_distance_to_goal ** 2
+
+        progress = current_distance_to_goal - final_distance_to_goal
+
+        progress_cost = -self.progress_weight * progress
+
+        speed_cost = self.speed_weight * np.mean(
+            np.linalg.norm(velocities, axis=1) ** 2
+        )
+
+        effort_cost = self.effort_weight * (
+            (control[0] - self.hover_thrust) ** 2
+            + control[1] ** 2
+            + control[2] ** 2
+            + control[3] ** 2
+        )
+
+        attitude_cost = self.attitude_weight * np.mean(
+            attitudes[:, 0] ** 2 + attitudes[:, 1] ** 2
+        )
+
+        altitude_error = final_position[2] - goal_position[2]
+
+        altitude_cost = self.altitude_weight * altitude_error ** 2
+
+        obstacle_cost = 0.0
+
+        if world is not None:
+            obstacle_cost = self.compute_obstacle_cost(
+                positions=positions,
+                world=world
+            )
+
+        total_cost = (
+            goal_cost
+            + progress_cost
+            + speed_cost
+            + effort_cost
+            + attitude_cost
+            + altitude_cost
+            + obstacle_cost
+        )
+
+        return total_cost
+
+    def compute_obstacle_cost(
+        self,
+        positions,
+        world
+    ):
+        """
+        Penalize predicted collisions, near-obstacle trajectories,
+        and flying too close to world boundaries.
+        """
+
+        obstacle_cost = 0.0
+
+        for position in positions:
+
+            if world.check_collision(
+                position=position,
+                robot_radius=self.robot_radius
+            ):
+                obstacle_cost += self.obstacle_weight * 100.0
+                continue
+
+            distance = world.nearest_obstacle_distance(position)
+
+            if distance < self.safety_distance:
+                obstacle_cost += self.obstacle_weight * (
+                    1.0 / (distance + 1e-6)
+                )
+
+            boundary_distance = self.distance_to_world_boundary(
+                position=position,
+                world=world
+            )
+
+            if boundary_distance < self.safety_distance:
+                obstacle_cost += self.obstacle_weight * (
+                    2.0 / (boundary_distance + 1e-6)
+                )
+
+        return obstacle_cost
+
+    def distance_to_world_boundary(
+        self,
+        position,
+        world
+    ):
+        """
+        Distance from position to the nearest world boundary,
+        accounting for robot radius.
+        """
+
+        x, y, z = position
+
+        x_min_distance = x - (world.xlim[0] + self.robot_radius)
+        x_max_distance = (world.xlim[1] - self.robot_radius) - x
+
+        y_min_distance = y - (world.ylim[0] + self.robot_radius)
+        y_max_distance = (world.ylim[1] - self.robot_radius) - y
+
+        z_min_distance = z - (world.zlim[0] + self.robot_radius)
+        z_max_distance = (world.zlim[1] - self.robot_radius) - z
+
+        return min(
+            x_min_distance,
+            x_max_distance,
+            y_min_distance,
+            y_max_distance,
+            z_min_distance,
+            z_max_distance
+        )
+
+    def clip_control(self, control):
+        """
+        Keep control within valid limits.
+        """
+
+        control = np.asarray(control, dtype=float).copy()
+
+        control[0] = np.clip(
+            control[0],
+            self.min_thrust,
+            self.max_thrust
+        )
+
+        control[1] = np.clip(
+            control[1],
+            -self.max_rate,
+            self.max_rate
+        )
+
+        control[2] = np.clip(
+            control[2],
+            -self.max_rate,
+            self.max_rate
+        )
+
+        control[3] = np.clip(
+            control[3],
+            -self.max_rate,
+            self.max_rate
+        )
+
+        return control

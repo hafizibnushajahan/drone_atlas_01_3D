@@ -1,0 +1,456 @@
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+
+def animate_quadcopter_trajectory(
+    trajectory,
+    waypoints=None,
+    waypoint_history=None,
+    world=None,
+    obstacle_history=None,
+    interval=20,
+    trail_length=None
+):
+    """
+    Animate a simplified 3D quadcopter trajectory.
+
+    trajectory:
+        numpy array with shape (N, 9)
+        state = [x, y, z, vx, vy, vz, roll, pitch, yaw]
+
+    waypoints:
+        numpy array with shape (M, 3)
+
+    waypoint_history:
+        numpy array with shape (N, 3)
+        current target waypoint at each timestep
+
+    world:
+        optional World3D object.
+        If provided, world bounds and obstacles are drawn.
+
+    obstacle_history:
+        optional list of obstacle lists.
+        Each item should contain boxes:
+            [x_min, y_min, z_min, width, depth, height]
+
+        If provided, obstacle boxes are updated each animation frame.
+
+    interval:
+        animation delay in milliseconds
+
+    trail_length:
+        if None, show full history.
+        if int, show only recent trajectory trail.
+    """
+
+    trajectory = np.asarray(trajectory)
+    positions = trajectory[:, :3]
+
+    fig = plt.figure()
+    ax = fig.add_subplot(111, projection="3d")
+
+    if world is not None:
+        ax.set_xlim(world.xlim)
+        ax.set_ylim(world.ylim)
+        ax.set_zlim(world.zlim)
+    else:
+        x_min, x_max = get_axis_limits(positions[:, 0], waypoints, axis=0)
+        y_min, y_max = get_axis_limits(positions[:, 1], waypoints, axis=1)
+        z_min, z_max = get_axis_limits(positions[:, 2], waypoints, axis=2)
+
+        ax.set_xlim(x_min, x_max)
+        ax.set_ylim(y_min, y_max)
+        ax.set_zlim(max(0.0, z_min), z_max)
+
+    ax.set_xlabel("x")
+    ax.set_ylabel("y")
+    ax.set_zlabel("z")
+    ax.set_title("Project 9.7: 3D Quadcopter Obstacle Visualization")
+
+    trajectory_line, = ax.plot(
+        [],
+        [],
+        [],
+        label="Trajectory"
+    )
+
+    drone_dot, = ax.plot(
+        [],
+        [],
+        [],
+        marker="o",
+        markersize=8,
+        linestyle="None",
+        label="Drone"
+    )
+
+    body_x_line, = ax.plot(
+        [],
+        [],
+        [],
+        linewidth=2,
+        label="Body x-axis"
+    )
+
+    body_y_line, = ax.plot(
+        [],
+        [],
+        [],
+        linewidth=2,
+        label="Body y-axis"
+    )
+
+    target_dot, = ax.plot(
+        [],
+        [],
+        [],
+        marker="s",
+        markersize=7,
+        linestyle="None",
+        label="Current target"
+    )
+
+    status_text = ax.text2D(
+        0.02,
+        0.95,
+        "",
+        transform=ax.transAxes
+    )
+
+    obstacle_collections = []
+
+    initial_obstacles = None
+
+    if obstacle_history is not None and len(obstacle_history) > 0:
+        initial_obstacles = obstacle_history[0]
+    elif world is not None:
+        initial_obstacles = world.get_obstacles()
+
+    if initial_obstacles is not None:
+        obstacle_collections = draw_obstacles(
+            ax=ax,
+            obstacles=initial_obstacles
+        )
+
+    if waypoints is not None:
+        waypoints = np.asarray(waypoints)
+
+        ax.scatter(
+            waypoints[:, 0],
+            waypoints[:, 1],
+            waypoints[:, 2],
+            marker="x",
+            s=80,
+            label="Waypoints"
+        )
+
+        for i, waypoint in enumerate(waypoints):
+            ax.text(
+                waypoint[0],
+                waypoint[1],
+                waypoint[2],
+                f" {i}"
+            )
+
+        ax.plot(
+            waypoints[:, 0],
+            waypoints[:, 1],
+            waypoints[:, 2],
+            linestyle=":",
+            label="Waypoint path"
+        )
+
+    ax.legend()
+
+    def init():
+        trajectory_line.set_data([], [])
+        trajectory_line.set_3d_properties([])
+
+        drone_dot.set_data([], [])
+        drone_dot.set_3d_properties([])
+
+        body_x_line.set_data([], [])
+        body_x_line.set_3d_properties([])
+
+        body_y_line.set_data([], [])
+        body_y_line.set_3d_properties([])
+
+        target_dot.set_data([], [])
+        target_dot.set_3d_properties([])
+
+        status_text.set_text("")
+
+        return (
+            trajectory_line,
+            drone_dot,
+            body_x_line,
+            body_y_line,
+            target_dot,
+            status_text
+        )
+
+    def update(frame):
+        if trail_length is None:
+            start_index = 0
+        else:
+            start_index = max(0, frame - trail_length)
+
+        current_trail = positions[start_index:frame + 1]
+
+        trajectory_line.set_data(
+            current_trail[:, 0],
+            current_trail[:, 1]
+        )
+        trajectory_line.set_3d_properties(
+            current_trail[:, 2]
+        )
+
+        x, y, z = positions[frame]
+        roll, pitch, yaw = trajectory[frame, 6:9]
+
+        drone_dot.set_data([x], [y])
+        drone_dot.set_3d_properties([z])
+
+        body_axes = compute_body_axes(
+            position=np.array([x, y, z]),
+            roll=roll,
+            pitch=pitch,
+            yaw=yaw,
+            scale=0.4
+        )
+
+        body_x_start, body_x_end = body_axes["x_axis"]
+        body_y_start, body_y_end = body_axes["y_axis"]
+
+        body_x_line.set_data(
+            [body_x_start[0], body_x_end[0]],
+            [body_x_start[1], body_x_end[1]]
+        )
+        body_x_line.set_3d_properties(
+            [body_x_start[2], body_x_end[2]]
+        )
+
+        body_y_line.set_data(
+            [body_y_start[0], body_y_end[0]],
+            [body_y_start[1], body_y_end[1]]
+        )
+        body_y_line.set_3d_properties(
+            [body_y_start[2], body_y_end[2]]
+        )
+
+        if waypoint_history is not None:
+            target = waypoint_history[frame]
+
+            target_dot.set_data([target[0]], [target[1]])
+            target_dot.set_3d_properties([target[2]])
+
+        if obstacle_history is not None:
+            update_obstacle_collections(
+                obstacle_collections=obstacle_collections,
+                obstacles=obstacle_history[frame]
+            )
+
+        status_text.set_text(f"Step: {frame}")
+
+        return (
+            trajectory_line,
+            drone_dot,
+            body_x_line,
+            body_y_line,
+            target_dot,
+            status_text,
+            *obstacle_collections
+        )
+
+    ani = animation.FuncAnimation(
+        fig,
+        update,
+        frames=len(trajectory),
+        init_func=init,
+        interval=interval,
+        blit=False
+    )
+
+    plt.show()
+
+
+def draw_obstacles(ax, obstacles):
+    """
+    Draw 3D box obstacles.
+
+    obstacle format:
+        [x_min, y_min, z_min, width, depth, height]
+    """
+
+    collections = []
+
+    for box in obstacles:
+        vertices = box_vertices(box)
+        faces = box_faces(vertices)
+
+        collection = Poly3DCollection(
+            faces,
+            alpha=0.35
+        )
+
+        ax.add_collection3d(collection)
+        collections.append(collection)
+
+    return collections
+
+
+def update_obstacle_collections(obstacle_collections, obstacles):
+    """
+    Update existing obstacle boxes for animation.
+    """
+
+    for collection, box in zip(obstacle_collections, obstacles):
+        vertices = box_vertices(box)
+        faces = box_faces(vertices)
+        collection.set_verts(faces)
+
+
+def box_vertices(box):
+    """
+    Return the 8 vertices of a 3D box.
+
+    box:
+        [x_min, y_min, z_min, width, depth, height]
+    """
+
+    x, y, z, width, depth, height = box
+
+    x0 = x
+    x1 = x + width
+
+    y0 = y
+    y1 = y + depth
+
+    z0 = z
+    z1 = z + height
+
+    return np.array([
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
+    ])
+
+
+def box_faces(vertices):
+    """
+    Return the 6 faces of a 3D box from its vertices.
+    """
+
+    return [
+        [vertices[0], vertices[1], vertices[2], vertices[3]],  # bottom
+        [vertices[4], vertices[5], vertices[6], vertices[7]],  # top
+        [vertices[0], vertices[1], vertices[5], vertices[4]],  # front
+        [vertices[2], vertices[3], vertices[7], vertices[6]],  # back
+        [vertices[1], vertices[2], vertices[6], vertices[5]],  # right
+        [vertices[0], vertices[3], vertices[7], vertices[4]],  # left
+    ]
+
+
+def compute_body_axes(
+    position,
+    roll,
+    pitch,
+    yaw,
+    scale=0.4
+):
+    """
+    Compute short body-frame x/y axis lines for visualization.
+    """
+
+    rotation = rotation_matrix(
+        roll=roll,
+        pitch=pitch,
+        yaw=yaw
+    )
+
+    body_x_direction = rotation @ np.array([1.0, 0.0, 0.0])
+    body_y_direction = rotation @ np.array([0.0, 1.0, 0.0])
+
+    x_axis_start = position - scale * body_x_direction
+    x_axis_end = position + scale * body_x_direction
+
+    y_axis_start = position - scale * body_y_direction
+    y_axis_end = position + scale * body_y_direction
+
+    return {
+        "x_axis": (x_axis_start, x_axis_end),
+        "y_axis": (y_axis_start, y_axis_end)
+    }
+
+
+def rotation_matrix(roll, pitch, yaw):
+    """
+    Rotation matrix from body frame to world frame.
+
+    Uses ZYX Euler convention:
+        R = Rz(yaw) @ Ry(pitch) @ Rx(roll)
+    """
+
+    cr = np.cos(roll)
+    sr = np.sin(roll)
+
+    cp = np.cos(pitch)
+    sp = np.sin(pitch)
+
+    cy = np.cos(yaw)
+    sy = np.sin(yaw)
+
+    rx = np.array([
+        [1, 0, 0],
+        [0, cr, -sr],
+        [0, sr, cr]
+    ])
+
+    ry = np.array([
+        [cp, 0, sp],
+        [0, 1, 0],
+        [-sp, 0, cp]
+    ])
+
+    rz = np.array([
+        [cy, -sy, 0],
+        [sy, cy, 0],
+        [0, 0, 1]
+    ])
+
+    return rz @ ry @ rx
+
+
+def get_axis_limits(values, waypoints=None, axis=0, margin=1.0):
+    """
+    Compute clean plot limits for one axis.
+    """
+
+    values = np.asarray(values)
+
+    all_values = values.copy()
+
+    if waypoints is not None:
+        waypoints = np.asarray(waypoints)
+        all_values = np.concatenate([
+            all_values,
+            waypoints[:, axis]
+        ])
+
+    min_value = np.min(all_values) - margin
+    max_value = np.max(all_values) + margin
+
+    if np.isclose(min_value, max_value):
+        min_value -= margin
+        max_value += margin
+
+    return min_value, max_value

@@ -1,0 +1,223 @@
+import numpy as np
+
+
+class World3D:
+    """
+    Simple 3D world for quadcopter simulation.
+
+    Supports:
+        - 3D goal position
+        - 3D world boundaries
+        - static box obstacles
+        - dynamic box obstacles
+        - collision checking
+
+    Static obstacle format:
+        [x_min, y_min, z_min, width, depth, height]
+
+    Dynamic obstacle format:
+        [x_min, y_min, z_min, width, depth, height, vx, vy, vz]
+    """
+
+    def __init__(
+        self,
+        goal,
+        wind=None,
+        obstacles=None,
+        dynamic_obstacles=None,
+        xlim=(-2.0, 15.0),
+        ylim=(-2.0, 15.0),
+        zlim=(0.0, 10.0)
+    ):
+        self.goal = np.array(goal, dtype=float)
+
+        self.wind = np.array(
+            wind if wind is not None else [0.0, 0.0, 0.0],
+            dtype=float
+        )
+
+        self.xlim = xlim
+        self.ylim = ylim
+        self.zlim = zlim
+
+        # Static obstacles:
+        # [x_min, y_min, z_min, width, depth, height]
+        self.static_obstacles = (
+            obstacles if obstacles is not None else []
+        )
+
+        # Dynamic obstacles:
+        # [x_min, y_min, z_min, width, depth, height, vx, vy, vz]
+        self.dynamic_obstacles = (
+            dynamic_obstacles if dynamic_obstacles is not None else []
+        )
+
+        self.update_obstacles()
+
+    def update(self, dt):
+        """
+        Move dynamic obstacles forward in time.
+        """
+
+        for obs in self.dynamic_obstacles:
+            obs[0] += obs[6] * dt
+            obs[1] += obs[7] * dt
+            obs[2] += obs[8] * dt
+
+        self.update_obstacles()
+
+    def update_obstacles(self):
+        """
+        Combine static and dynamic obstacles into one obstacle list.
+
+        self.obstacles always stores only box geometry:
+            [x_min, y_min, z_min, width, depth, height]
+        """
+
+        dynamic_boxes = [
+            obs[:6] for obs in self.dynamic_obstacles
+        ]
+
+        self.obstacles = self.static_obstacles + dynamic_boxes
+
+    def check_collision(self, position, robot_radius=0.0):
+        """
+        Check if a 3D position collides with any obstacle or boundary.
+
+        position:
+            [x, y, z]
+
+        robot_radius:
+            optional safety radius around the drone.
+            Expands obstacles and boundaries by this amount.
+        """
+
+        position = np.asarray(position, dtype=float)
+        x, y, z = position
+
+        if not self.inside_bounds(position, margin=robot_radius):
+            return True
+
+        for obs in self.obstacles:
+            if self.point_inside_box(
+                position=position,
+                box=obs,
+                margin=robot_radius
+            ):
+                return True
+
+        return False
+
+    def inside_bounds(self, position, margin=0.0):
+        """
+        Check if position is inside world boundaries.
+        """
+
+        position = np.asarray(position, dtype=float)
+        x, y, z = position
+
+        if x < self.xlim[0] + margin:
+            return False
+
+        if x > self.xlim[1] - margin:
+            return False
+
+        if y < self.ylim[0] + margin:
+            return False
+
+        if y > self.ylim[1] - margin:
+            return False
+
+        if z < self.zlim[0] + margin:
+            return False
+
+        if z > self.zlim[1] - margin:
+            return False
+
+        return True
+
+    def point_inside_box(self, position, box, margin=0.0):
+        """
+        Check if a point is inside a 3D box obstacle.
+
+        box:
+            [x_min, y_min, z_min, width, depth, height]
+        """
+
+        position = np.asarray(position, dtype=float)
+        x, y, z = position
+
+        ox, oy, oz, width, depth, height = box
+
+        x_min = ox - margin
+        x_max = ox + width + margin
+
+        y_min = oy - margin
+        y_max = oy + depth + margin
+
+        z_min = oz - margin
+        z_max = oz + height + margin
+
+        return (
+            x_min <= x <= x_max
+            and y_min <= y <= y_max
+            and z_min <= z <= z_max
+        )
+
+    def distance_to_box(self, position, box):
+        """
+        Compute shortest distance from a point to a 3D box.
+
+        Returns:
+            0.0 if the point is inside the box.
+        """
+
+        position = np.asarray(position, dtype=float)
+        x, y, z = position
+
+        ox, oy, oz, width, depth, height = box
+
+        x_max = ox + width
+        y_max = oy + depth
+        z_max = oz + height
+
+        dx = max(ox - x, 0.0, x - x_max)
+        dy = max(oy - y, 0.0, y - y_max)
+        dz = max(oz - z, 0.0, z - z_max)
+
+        return np.sqrt(dx * dx + dy * dy + dz * dz)
+
+    def nearest_obstacle_distance(self, position):
+        """
+        Return distance to the nearest obstacle.
+
+        If there are no obstacles, returns np.inf.
+        """
+
+        if len(self.obstacles) == 0:
+            return np.inf
+
+        distances = [
+            self.distance_to_box(position, obs)
+            for obs in self.obstacles
+        ]
+
+        return min(distances)
+
+    def get_obstacles(self):
+        """
+        Return current obstacle boxes.
+        """
+
+        return self.obstacles
+
+    def get_bounds(self):
+        """
+        Return world boundary limits.
+        """
+
+        return {
+            "xlim": self.xlim,
+            "ylim": self.ylim,
+            "zlim": self.zlim
+        }

@@ -1,0 +1,46 @@
+import numpy as np
+
+
+class Barometer:
+    """
+    Simulated barometer sensor.
+
+    Measures altitude z with Gaussian noise.
+
+    Input:
+        true_altitude:
+            z
+
+    Output:
+        noisy_altitude:
+            z_noisy
+    """
+
+    def __init__(
+        self,
+        noise_std=0.05,
+        enabled=True,
+        random_seed=None
+    ):
+        self.noise_std = noise_std
+        self.enabled = enabled
+        self.rng = np.random.default_rng(random_seed)
+
+    def measure(self, true_altitude):
+        """
+        Return noisy altitude measurement.
+        """
+
+        true_altitude = float(true_altitude)
+
+        if not self.enabled:
+            return true_altitude
+
+        noise = self.rng.normal(
+            loc=0.0,
+            scale=self.noise_std
+        )
+
+        measurement = true_altitude + noise
+
+        return measurement

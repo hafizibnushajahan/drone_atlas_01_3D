@@ -1,0 +1,218 @@
+import os
+import torch
+import numpy as np
+
+from Learning.PINN_Quadcopter_Dynamics import PINNQuadcopterDynamicsModel
+
+
+class LearnedQuadcopterPhysics:
+    """
+    Wrapper around the trained quadcopter PINN dynamics model.
+
+    Input state:
+        [x, y, z,
+         vx, vy, vz,
+         roll, pitch, yaw]
+
+    Input control:
+        [thrust, roll_rate, pitch_rate, yaw_rate]
+
+    Output state:
+        [next_x, next_y, next_z,
+         next_vx, next_vy, next_vz,
+         next_roll, next_pitch, next_yaw]
+    """
+
+    def __init__(
+        self,
+        model_path=None,
+        hidden_size=128,
+        device="cpu"
+    ):
+        self.device = torch.device(device)
+
+        if model_path is None:
+            current_dir = os.path.dirname(os.path.abspath(__file__))
+            model_path = os.path.join(
+                current_dir,
+                "pinn_quadcopter_dynamics_model.pth"
+            )
+
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(
+                f"Trained quadcopter PINN model not found at: {model_path}"
+            )
+
+        self.model = PINNQuadcopterDynamicsModel(
+            input_size=13,
+            hidden_size=hidden_size,
+            output_size=9
+        ).to(self.device)
+
+        self.model.load_state_dict(
+            torch.load(
+                model_path,
+                map_location=self.device
+            )
+        )
+
+        self.model.eval()
+
+    def predict_next_state(self, state, control):
+        """
+        Predict one next state.
+
+        state:
+            [x, y, z, vx, vy, vz, roll, pitch, yaw]
+
+        control:
+            [thrust, roll_rate, pitch_rate, yaw_rate]
+        """
+
+        state = np.asarray(state, dtype=np.float32)
+        control = np.asarray(control, dtype=np.float32)
+
+        if state.shape[0] != 9:
+            raise ValueError(
+                "Expected state shape [9]: "
+                "[x, y, z, vx, vy, vz, roll, pitch, yaw]"
+            )
+
+        if control.shape[0] != 4:
+            raise ValueError(
+                "Expected control shape [4]: "
+                "[thrust, roll_rate, pitch_rate, yaw_rate]"
+            )
+
+        input_vector = np.concatenate([
+            state,
+            control
+        ])
+
+        input_tensor = torch.tensor(
+            input_vector,
+            dtype=torch.float32,
+            device=self.device
+        ).unsqueeze(0)
+
+        with torch.no_grad():
+            prediction = self.model(input_tensor)
+
+        return prediction.cpu().numpy()[0]
+
+    def predict_batch(self, states, controls):
+        """
+        Predict many next states at once.
+
+        states:
+            shape [N, 9]
+
+        controls:
+            shape [N, 4]
+        """
+
+        states = np.asarray(states, dtype=np.float32)
+        controls = np.asarray(controls, dtype=np.float32)
+
+        if states.ndim != 2 or states.shape[1] != 9:
+            raise ValueError(
+                "Expected states shape [N, 9]"
+            )
+
+        if controls.ndim != 2 or controls.shape[1] != 4:
+            raise ValueError(
+                "Expected controls shape [N, 4]"
+            )
+
+        input_vectors = np.hstack([
+            states,
+            controls
+        ])
+
+        input_tensor = torch.tensor(
+            input_vectors,
+            dtype=torch.float32,
+            device=self.device
+        )
+
+        with torch.no_grad():
+            predictions = self.model(input_tensor)
+
+        return predictions.cpu().numpy()
+
+    def rollout(self, initial_state, control_sequence):
+        """
+        Predict multi-step trajectory.
+
+        initial_state:
+            [x, y, z, vx, vy, vz, roll, pitch, yaw]
+
+        control_sequence:
+            shape [horizon, 4]
+        """
+
+        current_state = np.asarray(
+            initial_state,
+            dtype=np.float32
+        )
+
+        control_sequence = np.asarray(
+            control_sequence,
+            dtype=np.float32
+        )
+
+        if control_sequence.ndim != 2 or control_sequence.shape[1] != 4:
+            raise ValueError(
+                "Expected control_sequence shape [horizon, 4]"
+            )
+
+        trajectory = [
+            current_state.copy()
+        ]
+
+        for control in control_sequence:
+            next_state = self.predict_next_state(
+                state=current_state,
+                control=control
+            )
+
+            next_state[6] = self.normalize_angle(next_state[6])
+            next_state[7] = self.normalize_angle(next_state[7])
+            next_state[8] = self.normalize_angle(next_state[8])
+
+            trajectory.append(next_state.copy())
+            current_state = next_state
+
+        return np.array(trajectory)
+
+    def rollout_constant_control(
+        self,
+        initial_state,
+        control,
+        horizon
+    ):
+        """
+        Predict rollout using the same control repeatedly.
+        """
+
+        control = np.asarray(
+            control,
+            dtype=np.float32
+        )
+
+        control_sequence = np.tile(
+            control,
+            (horizon, 1)
+        )
+
+        return self.rollout(
+            initial_state=initial_state,
+            control_sequence=control_sequence
+        )
+
+    def normalize_angle(self, angle):
+        """
+        Normalize angle to [-pi, pi].
+        """
+
+        return (angle + np.pi) % (2 * np.pi) - np.pi

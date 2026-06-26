@@ -1,0 +1,274 @@
+import os
+import sys
+import numpy as np
+import torch
+
+# Allow running this file directly from the Learning directory
+current_dir = os.path.dirname(os.path.abspath(__file__))
+project_root = os.path.dirname(current_dir)
+
+if project_root not in sys.path:
+    sys.path.append(project_root)
+
+from Physics_quadcopter import SimpleQuadcopter
+from Learning.PINN_Quadcopter_Dynamics import PINNQuadcopterDynamicsModel
+
+
+def normalize_angle(angle):
+    """
+    Normalize angle to [-pi, pi].
+    """
+
+    return (angle + np.pi) % (2 * np.pi) - np.pi
+
+
+def angle_error(predicted, true):
+    """
+    Smallest signed angle error.
+    """
+
+    return normalize_angle(predicted - true)
+
+
+def generate_test_data(
+    num_samples=5000,
+    dt=0.01,
+    mass=1.0,
+    gravity=9.81,
+    random_seed=123
+):
+    """
+    Generate fresh quadcopter one-step test data.
+
+    Input:
+        [x, y, z,
+         vx, vy, vz,
+         roll, pitch, yaw,
+         thrust, roll_rate, pitch_rate, yaw_rate]
+
+    Target:
+        [next_x, next_y, next_z,
+         next_vx, next_vy, next_vz,
+         next_roll, next_pitch, next_yaw]
+    """
+
+    rng = np.random.default_rng(random_seed)
+
+    inputs = []
+    targets = []
+
+    for _ in range(num_samples):
+
+        position = rng.uniform(
+            low=[-2.0, -2.0, 0.2],
+            high=[8.0, 8.0, 7.0]
+        )
+
+        velocity = rng.uniform(
+            low=[-2.0, -2.0, -1.0],
+            high=[2.0, 2.0, 1.0]
+        )
+
+        attitude = rng.uniform(
+            low=[-0.5, -0.5, -np.pi],
+            high=[0.5, 0.5, np.pi]
+        )
+
+        state = np.concatenate([
+            position,
+            velocity,
+            attitude
+        ])
+
+        thrust = rng.uniform(
+            low=0.0,
+            high=20.0
+        )
+
+        roll_rate = rng.uniform(
+            low=-1.5,
+            high=1.5
+        )
+
+        pitch_rate = rng.uniform(
+            low=-1.5,
+            high=1.5
+        )
+
+        yaw_rate = rng.uniform(
+            low=-1.5,
+            high=1.5
+        )
+
+        control = np.array([
+            thrust,
+            roll_rate,
+            pitch_rate,
+            yaw_rate
+        ])
+
+        drone = SimpleQuadcopter(
+            mass=mass,
+            gravity=gravity,
+            state=state.copy()
+        )
+
+        next_state = drone.step(
+            control=control,
+            dt=dt,
+            wind=np.array([0.0, 0.0, 0.0])
+        )
+
+        input_vector = np.concatenate([
+            state,
+            control
+        ])
+
+        inputs.append(input_vector)
+        targets.append(next_state)
+
+    return (
+        np.array(inputs, dtype=np.float32),
+        np.array(targets, dtype=np.float32)
+    )
+
+
+def main():
+    dt = 0.01
+    mass = 1.0
+    gravity = 9.81
+    hidden_size = 128
+    num_samples = 5000
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    model_path = os.path.join(
+        current_dir,
+        "pinn_quadcopter_dynamics_model.pth"
+    )
+
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(
+            f"Model not found at: {model_path}. "
+            "Run Learning/train_pinn_quadcopter_dynamics.py first."
+        )
+
+    print("===== Test Quadcopter PINN Dynamics =====")
+    print("Device:", device)
+    print("Model path:", model_path)
+    print("Test samples:", num_samples)
+    print()
+
+    inputs, true_next_states = generate_test_data(
+        num_samples=num_samples,
+        dt=dt,
+        mass=mass,
+        gravity=gravity,
+        random_seed=123
+    )
+
+    model = PINNQuadcopterDynamicsModel(
+        input_size=13,
+        hidden_size=hidden_size,
+        output_size=9
+    ).to(device)
+
+    model.load_state_dict(
+        torch.load(
+            model_path,
+            map_location=device
+        )
+    )
+
+    model.eval()
+
+    input_tensor = torch.tensor(
+        inputs,
+        dtype=torch.float32,
+        device=device
+    )
+
+    with torch.no_grad():
+        predicted_next_states = model(input_tensor)
+
+    predicted_next_states = predicted_next_states.cpu().numpy()
+
+    # Raw global errors
+    mse = np.mean(
+        (predicted_next_states - true_next_states) ** 2
+    )
+
+    mae = np.mean(
+        np.abs(predicted_next_states - true_next_states)
+    )
+
+    # Component errors
+    position_errors = np.linalg.norm(
+        predicted_next_states[:, 0:3] - true_next_states[:, 0:3],
+        axis=1
+    )
+
+    velocity_errors = np.linalg.norm(
+        predicted_next_states[:, 3:6] - true_next_states[:, 3:6],
+        axis=1
+    )
+
+    attitude_errors = np.zeros(num_samples)
+
+    for i in range(num_samples):
+        roll_error = angle_error(
+            predicted_next_states[i, 6],
+            true_next_states[i, 6]
+        )
+
+        pitch_error = angle_error(
+            predicted_next_states[i, 7],
+            true_next_states[i, 7]
+        )
+
+        yaw_error = angle_error(
+            predicted_next_states[i, 8],
+            true_next_states[i, 8]
+        )
+
+        attitude_errors[i] = np.linalg.norm([
+            roll_error,
+            pitch_error,
+            yaw_error
+        ])
+
+    print("===== Quadcopter PINN Test Results =====")
+    print("Mean Squared Error:", mse)
+    print("Mean Absolute Error:", mae)
+    print()
+    print("Average position error:", np.mean(position_errors))
+    print("Average velocity error:", np.mean(velocity_errors))
+    print("Average attitude error:", np.mean(attitude_errors))
+    print()
+    print("Max position error:", np.max(position_errors))
+    print("Max velocity error:", np.max(velocity_errors))
+    print("Max attitude error:", np.max(attitude_errors))
+
+    example_index = 0
+
+    print()
+    print("===== Example Prediction =====")
+    print("Input [x, y, z, vx, vy, vz, roll, pitch, yaw, thrust, roll_rate, pitch_rate, yaw_rate]:")
+    print(inputs[example_index])
+    print()
+    print("True next state:")
+    print(true_next_states[example_index])
+    print()
+    print("Predicted next state:")
+    print(predicted_next_states[example_index])
+    print()
+    print("Position error:")
+    print(position_errors[example_index])
+    print("Velocity error:")
+    print(velocity_errors[example_index])
+    print("Attitude error:")
+    print(attitude_errors[example_index])
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,211 @@
+import os
+import sys
+import numpy as np
+import torch
+from torch.utils.data import TensorDataset, DataLoader
+
+# Allow running this file directly from the Learning directory
+current_dir = os.path.dirname(os.path.abspath(__file__))
+project_root = os.path.dirname(current_dir)
+
+if project_root not in sys.path:
+    sys.path.append(project_root)
+
+from Physics_quadcopter import SimpleQuadcopter
+from Learning.PINN_Quadcopter_Dynamics import (
+    PINNQuadcopterDynamicsModel,
+    PINNQuadcopterDynamicsTrainer
+)
+
+
+def generate_quadcopter_data(
+    num_samples=100000,
+    dt=0.01,
+    mass=1.0,
+    gravity=9.81,
+    random_seed=42
+):
+    """
+    Generate one-step quadcopter dynamics training data.
+
+    Input:
+        [x, y, z,
+         vx, vy, vz,
+         roll, pitch, yaw,
+         thrust, roll_rate, pitch_rate, yaw_rate]
+
+    Target:
+        [next_x, next_y, next_z,
+         next_vx, next_vy, next_vz,
+         next_roll, next_pitch, next_yaw]
+    """
+
+    rng = np.random.default_rng(random_seed)
+
+    inputs = []
+    targets = []
+
+    for _ in range(num_samples):
+
+        # Random state ranges
+        position = rng.uniform(
+            low=[-2.0, -2.0, 0.2],
+            high=[8.0, 8.0, 7.0]
+        )
+
+        velocity = rng.uniform(
+            low=[-2.0, -2.0, -1.0],
+            high=[2.0, 2.0, 1.0]
+        )
+
+        attitude = rng.uniform(
+            low=[-0.5, -0.5, -np.pi],
+            high=[0.5, 0.5, np.pi]
+        )
+
+        state = np.concatenate([
+            position,
+            velocity,
+            attitude
+        ])
+
+        # Random control ranges
+        thrust = rng.uniform(
+            low=0.0,
+            high=20.0
+        )
+
+        roll_rate = rng.uniform(
+            low=-1.5,
+            high=1.5
+        )
+
+        pitch_rate = rng.uniform(
+            low=-1.5,
+            high=1.5
+        )
+
+        yaw_rate = rng.uniform(
+            low=-1.5,
+            high=1.5
+        )
+
+        control = np.array([
+            thrust,
+            roll_rate,
+            pitch_rate,
+            yaw_rate
+        ])
+
+        drone = SimpleQuadcopter(
+            mass=mass,
+            gravity=gravity,
+            state=state.copy()
+        )
+
+        next_state = drone.step(
+            control=control,
+            dt=dt,
+            wind=np.array([0.0, 0.0, 0.0])
+        )
+
+        input_vector = np.concatenate([
+            state,
+            control
+        ])
+
+        inputs.append(input_vector)
+        targets.append(next_state)
+
+    inputs = np.array(inputs, dtype=np.float32)
+    targets = np.array(targets, dtype=np.float32)
+
+    return inputs, targets
+
+
+def main():
+    dt = 0.01
+    mass = 1.0
+    gravity = 9.81
+
+    num_samples = 50000
+    batch_size = 256
+    epochs = 120
+    learning_rate = 1e-3
+    physics_weight = 2.0
+    hidden_size = 128
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    print("===== Train Quadcopter PINN Dynamics =====")
+    print("Device:", device)
+    print("Samples:", num_samples)
+    print("Batch size:", batch_size)
+    print("Epochs:", epochs)
+    print("dt:", dt)
+    print()
+
+    inputs, targets = generate_quadcopter_data(
+        num_samples=num_samples,
+        dt=dt,
+        mass=mass,
+        gravity=gravity,
+        random_seed=42
+    )
+
+    dataset = TensorDataset(
+        torch.tensor(inputs, dtype=torch.float32),
+        torch.tensor(targets, dtype=torch.float32)
+    )
+
+    train_loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=True
+    )
+
+    model = PINNQuadcopterDynamicsModel(
+        input_size=13,
+        hidden_size=hidden_size,
+        output_size=9
+    )
+
+    trainer = PINNQuadcopterDynamicsTrainer(
+        model=model,
+        dt=dt,
+        mass=mass,
+        gravity=gravity,
+        physics_weight=physics_weight,
+        learning_rate=learning_rate,
+        device=device
+    )
+
+    history = trainer.train(
+        train_loader=train_loader,
+        epochs=epochs,
+        print_every=5
+    )
+
+    model_path = os.path.join(
+        current_dir,
+        "pinn_quadcopter_dynamics_model.pth"
+    )
+
+    torch.save(
+        model.state_dict(),
+        model_path
+    )
+
+    print()
+    print("Training complete.")
+    print("Model saved to:", model_path)
+
+    final_losses = history[-1]
+    print()
+    print("Final total loss:", final_losses["total_loss"])
+    print("Final data loss:", final_losses["data_loss"])
+    print("Final physics loss:", final_losses["physics_loss"])
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,245 @@
+import numpy as np
+
+
+class QuadcopterAPFController:
+    """
+    3D Artificial Potential Field helper for quadcopter navigation.
+
+    This does not directly command thrust/roll/pitch/yaw.
+
+    Instead, it computes a safer local target position by combining:
+
+        attraction toward the waypoint
+        repulsion away from nearby 3D obstacle boxes
+
+    Then your existing QuadcopterController flies toward that local target.
+
+    Input:
+        state:
+            [x, y, z, vx, vy, vz, roll, pitch, yaw]
+
+        goal_position:
+            [goal_x, goal_y, goal_z]
+
+        world:
+            World3D object containing obstacles
+
+    Output:
+        local_goal_position:
+            [local_x, local_y, local_z]
+    """
+
+    def __init__(
+        self,
+        attractive_gain=1.0,
+        repulsive_gain=3.0,
+        influence_distance=2.5,
+        local_goal_distance=1.0,
+        max_repulsive_force=5.0,
+        z_repulsion_gain=1.0
+    ):
+        self.attractive_gain = attractive_gain
+        self.repulsive_gain = repulsive_gain
+        self.influence_distance = influence_distance
+        self.local_goal_distance = local_goal_distance
+        self.max_repulsive_force = max_repulsive_force
+        self.z_repulsion_gain = z_repulsion_gain
+
+    def compute_local_goal(
+        self,
+        state,
+        goal_position,
+        world
+    ):
+        """
+        Compute a short-range local target that bends away from obstacles.
+        """
+
+        state = np.asarray(state, dtype=float)
+        goal_position = np.asarray(goal_position, dtype=float)
+
+        position = state[:3]
+
+        attractive_force = self.compute_attractive_force(
+            position=position,
+            goal_position=goal_position
+        )
+
+        repulsive_force = self.compute_repulsive_force(
+            position=position,
+            world=world
+        )
+
+        total_force = attractive_force + repulsive_force
+
+        norm = np.linalg.norm(total_force)
+
+        if norm <= 1e-8:
+            return goal_position.copy()
+
+        direction = total_force / norm
+
+        local_goal = position + self.local_goal_distance * direction
+
+        local_goal = self.clip_to_world_bounds(
+            local_goal=local_goal,
+            world=world
+        )
+
+        return local_goal
+
+    def compute_attractive_force(
+        self,
+        position,
+        goal_position
+    ):
+        """
+        Pull the drone toward the current waypoint.
+        """
+
+        direction_to_goal = goal_position - position
+        distance_to_goal = np.linalg.norm(direction_to_goal)
+
+        if distance_to_goal <= 1e-8:
+            return np.array([0.0, 0.0, 0.0])
+
+        direction_to_goal = direction_to_goal / distance_to_goal
+
+        return self.attractive_gain * direction_to_goal
+
+    def compute_repulsive_force(
+        self,
+        position,
+        world
+    ):
+        """
+        Push the drone away from nearby 3D box obstacles.
+        """
+
+        repulsive_force = np.array([0.0, 0.0, 0.0])
+
+        for box in world.get_obstacles():
+
+            closest_point = self.closest_point_on_box(
+                position=position,
+                box=box
+            )
+
+            away_vector = position - closest_point
+            distance = np.linalg.norm(away_vector)
+
+            if distance >= self.influence_distance:
+                continue
+
+            if distance <= 1e-6:
+                away_vector = self.fallback_away_direction(
+                    position=position,
+                    box=box
+                )
+                distance = 1e-6
+            else:
+                away_vector = away_vector / distance
+
+            strength = self.repulsive_gain * (
+                (1.0 / distance) - (1.0 / self.influence_distance)
+            ) / (distance ** 2)
+
+            strength = min(strength, self.max_repulsive_force)
+
+            force = strength * away_vector
+
+            force[2] *= self.z_repulsion_gain
+
+            repulsive_force += force
+
+        return repulsive_force
+
+    def closest_point_on_box(
+        self,
+        position,
+        box
+    ):
+        """
+        Compute closest point on or inside an axis-aligned 3D box.
+        """
+
+        position = np.asarray(position, dtype=float)
+
+        ox, oy, oz, width, depth, height = box
+
+        x_min = ox
+        x_max = ox + width
+
+        y_min = oy
+        y_max = oy + depth
+
+        z_min = oz
+        z_max = oz + height
+
+        closest_x = np.clip(position[0], x_min, x_max)
+        closest_y = np.clip(position[1], y_min, y_max)
+        closest_z = np.clip(position[2], z_min, z_max)
+
+        return np.array([
+            closest_x,
+            closest_y,
+            closest_z
+        ])
+
+    def fallback_away_direction(
+        self,
+        position,
+        box
+    ):
+        """
+        Used if the drone is exactly inside or on an obstacle.
+
+        It pushes away from the obstacle center.
+        """
+
+        ox, oy, oz, width, depth, height = box
+
+        center = np.array([
+            ox + 0.5 * width,
+            oy + 0.5 * depth,
+            oz + 0.5 * height
+        ])
+
+        direction = position - center
+        norm = np.linalg.norm(direction)
+
+        if norm <= 1e-8:
+            return np.array([0.0, 0.0, 1.0])
+
+        return direction / norm
+
+    def clip_to_world_bounds(
+        self,
+        local_goal,
+        world
+    ):
+        """
+        Keep local goal inside world boundaries.
+        """
+
+        local_goal = np.asarray(local_goal, dtype=float)
+
+        local_goal[0] = np.clip(
+            local_goal[0],
+            world.xlim[0],
+            world.xlim[1]
+        )
+
+        local_goal[1] = np.clip(
+            local_goal[1],
+            world.ylim[0],
+            world.ylim[1]
+        )
+
+        local_goal[2] = np.clip(
+            local_goal[2],
+            world.zlim[0],
+            world.zlim[1]
+        )
+
+        return local_goal

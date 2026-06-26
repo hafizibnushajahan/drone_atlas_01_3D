@@ -1,0 +1,54 @@
+import numpy as np
+
+
+class Compass3D:
+    """
+    Simulated 3D compass sensor.
+
+    In this simplified quadcopter model, the compass measures yaw.
+
+    Input:
+        true_yaw:
+            yaw angle in radians
+
+    Output:
+        noisy_yaw:
+            yaw angle in radians, normalized to [-pi, pi]
+    """
+
+    def __init__(
+        self,
+        noise_std=0.02,
+        enabled=True,
+        random_seed=None
+    ):
+        self.noise_std = noise_std
+        self.enabled = enabled
+        self.rng = np.random.default_rng(random_seed)
+
+    def measure(self, true_yaw):
+        """
+        Return noisy yaw measurement.
+        """
+
+        true_yaw = float(true_yaw)
+        true_yaw = self.normalize_angle(true_yaw)
+
+        if not self.enabled:
+            return true_yaw
+
+        noise = self.rng.normal(
+            loc=0.0,
+            scale=self.noise_std
+        )
+
+        measured_yaw = true_yaw + noise
+
+        return self.normalize_angle(measured_yaw)
+
+    def normalize_angle(self, angle):
+        """
+        Normalize angle to [-pi, pi].
+        """
+
+        return (angle + np.pi) % (2 * np.pi) - np.pi
